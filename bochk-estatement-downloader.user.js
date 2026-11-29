@@ -1,12 +1,17 @@
 // ==UserScript==
 // @name         中银香港电子结单批量下载
 // @namespace    chase.bochk-estatement-downloader
-// @version      0.2.0
-// @description  在中银香港网上银行「查询结单/通知书」页面批量串行下载 PDF 结单，支持跨页全量下载、一键下载最新月结单与本分类全部账户最新月结单，并按结单类别与年月自动命名。
+// @version      0.3.0
+// @description  在中银香港网上银行批量串行下载 PDF 结单，支持登录后自动直达结单页并默认搜索第一张卡、跨页全量下载、下载最新与本类全部最新，并支持关联个人账单站自动识别已入库项只勾选未上传结单。
 // @license      MIT
-// @match        https://its.bochk.com/eav.*
+// @match        https://its.bochk.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
+// @connect      *
 // @homepageURL  https://github.com/chasezhang1999/bochk-estatement-downloader
 // @supportURL   https://github.com/chasezhang1999/bochk-estatement-downloader/issues
 // @updateURL    https://raw.githubusercontent.com/chasezhang1999/bochk-estatement-downloader/main/bochk-estatement-downloader.user.js
@@ -25,6 +30,11 @@
   const MAX_PAGES = 20;
   const STYLE_ID = 'bochk-dl-style';
   const BAR_ID = 'bochk-dl-bar';
+  const FLOAT_ID = 'bochk-dl-float';
+  const STORAGE_AUTO_JUMP = 'bochk_dl_auto_jump';
+  const SESSION_AUTO_JUMPED = 'bochk_dl_auto_jumped';
+  const SESSION_AUTO_SEARCHED = 'bochk_dl_auto_searched';
+  const GM_CARDS_SITE_URL = 'cardsSiteUrl';
 
   const EN_MONTHS = {
     jan: '01', january: '01',
@@ -73,7 +83,6 @@
     const label = cleanText(rawLabel);
     if (!label) return currentYear || 'statement';
 
-    // YYYY/MM/DD or YYYY-MM-DD (optional trailing text)
     let m = label.match(/^(20\d{2})[\/.\-](\d{1,2})[\/.\-](\d{1,2})(.*)$/);
     if (m) {
       const date = `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
@@ -81,7 +90,6 @@
       return rest ? `${date}_${rest}` : date;
     }
 
-    // DD/MM/YYYY or DD-MM-YYYY (HK style, optional trailing text)
     m = label.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](20\d{2})(.*)$/);
     if (m) {
       const date = `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
@@ -89,7 +97,6 @@
       return rest ? `${date}_${rest}` : date;
     }
 
-    // Chinese month + day: "10月15日" / "10 月 15 號"
     m = label.match(/^(\d{1,2})\s*月\s*(\d{1,2})\s*[日號号](.*)$/);
     if (m && currentYear) {
       const date = `${currentYear}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
@@ -97,7 +104,6 @@
       return rest ? `${date}_${rest}` : date;
     }
 
-    // Chinese month: "10 月" / "09月"
     m = label.match(/^(\d{1,2})\s*月(.*)$/);
     if (m && currentYear) {
       const ym = `${currentYear}-${m[1].padStart(2, '0')}`;
@@ -105,7 +111,6 @@
       return rest ? `${ym}_${rest}` : ym;
     }
 
-    // English month (+ optional day): "Oct", "October", "Oct 15"
     m = label.match(/^([A-Za-z]{3,9})(?:\s+(\d{1,2}))?(.*)$/);
     if (m && currentYear) {
       const mm = EN_MONTHS[m[1].toLowerCase()];
@@ -116,7 +121,6 @@
       }
     }
 
-    // English day + month: "15 Oct"
     m = label.match(/^(\d{1,2})\s+([A-Za-z]{3,9})(.*)$/);
     if (m && currentYear) {
       const mm = EN_MONTHS[m[2].toLowerCase()];
@@ -133,14 +137,20 @@
 
   function isPdfBuffer(buffer) {
     if (!buffer || buffer.byteLength < 5) return false;
-    const head = new Uint8Array(buffer, 0, 5);
-    return (
-      head[0] === 0x25 && // %
-      head[1] === 0x50 && // P
-      head[2] === 0x44 && // D
-      head[3] === 0x46 && // F
-      head[4] === 0x2d    // -
-    );
+    const limit = Math.min(buffer.byteLength, 2048);
+    const bytes = new Uint8Array(buffer, 0, limit);
+    for (let i = 0; i <= bytes.length - 5; i++) {
+      if (
+        bytes[i] === 0x25 &&
+        bytes[i + 1] === 0x50 &&
+        bytes[i + 2] === 0x44 &&
+        bytes[i + 3] === 0x46 &&
+        bytes[i + 4] === 0x2d
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function createFilenameAllocator(sharedCounts = new Map()) {
@@ -174,6 +184,57 @@
     return valid;
   }
 
+  function extractLast4Digits(text) {
+    const matches = String(text || '').match(/\d{4,}/g);
+    if (!matches || matches.length === 0) return '';
+    return matches[matches.length - 1].slice(-4);
+  }
+
+  function normalizeCardsSiteUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const u = new URL(withProto);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+      return u.origin;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function buildUploadedIndex(statementsObj) {
+    const exactKeys = new Set();
+    const ymKeys = new Set();
+    let count = 0;
+    for (const st of Object.values(statementsObj || {})) {
+      if (!st || st.x) continue;
+      const digits = extractLast4Digits(st.digits);
+      const dm = String(st.statementDate || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
+      if (!digits || !dm) continue;
+      const ym = dm[1];
+      ymKeys.add(`${digits}|${ym}`);
+      if (dm[2]) exactKeys.add(`${digits}|${ym}-${dm[2]}`);
+      count++;
+    }
+    return { exactKeys, ymKeys, count };
+  }
+
+  function isStatementCategoryEligible(prefix) {
+    return !/通知[書书]|advice|notice/i.test(String(prefix || ''));
+  }
+
+  function isUploadedInIndex(index, accountLabel, periodStr) {
+    if (!index || index.count === 0 || !isStatementCategoryEligible(accountLabel)) return false;
+    const digits = extractLast4Digits(accountLabel);
+    if (!digits) return false;
+    const m = String(periodStr || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
+    if (!m) return false;
+    const ym = m[1];
+    if (m[2] && index.exactKeys.has(`${digits}|${ym}-${m[2]}`)) return true;
+    return index.ymKeys.has(`${digits}|${ym}`);
+  }
+
   // Export pure helpers for unit tests in Node.js without affecting browser runtime.
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -186,8 +247,70 @@
       createFilenameAllocator,
       buildUniqueFilenames,
       filterAccountOptions,
+      extractLast4Digits,
+      normalizeCardsSiteUrl,
+      buildUploadedIndex,
+      isStatementCategoryEligible,
+      isUploadedInIndex,
     };
     return;
+  }
+
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const pageFetch = (...args) => pageWin.fetch(...args);
+
+  function gmGet(key, fallback = '') {
+    try {
+      return typeof GM_getValue === 'function' ? GM_getValue(key, fallback) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function gmSet(key, value) {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(key, value);
+    } catch (_) {
+      // Ignore storage errors.
+    }
+  }
+
+  function fetchCardsUploadedIndex(siteUrl) {
+    return new Promise((resolve) => {
+      if (!siteUrl || typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ ok: false, reason: 'unconfigured' });
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: `${siteUrl}/api/state`,
+        anonymous: false,
+        timeout: 10000,
+        onload(res) {
+          if (res.status === 401 || res.status === 403) {
+            resolve({ ok: false, authRequired: true });
+            return;
+          }
+          if (res.status < 200 || res.status >= 300) {
+            resolve({ ok: false, reason: `HTTP ${res.status}` });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(res.responseText);
+            const statements = parsed?.data?.statements || {};
+            resolve({ ok: true, index: buildUploadedIndex(statements) });
+          } catch (_) {
+            resolve({ ok: false, reason: '解析失败' });
+          }
+        },
+        onerror() {
+          resolve({ ok: false, reason: '连接失败' });
+        },
+        ontimeout() {
+          resolve({ ok: false, reason: '超时' });
+        },
+      });
+    });
   }
 
   function sleep(ms, signal) {
@@ -278,22 +401,36 @@
         opacity: 0.45;
         cursor: not-allowed;
       }
+      #${BAR_ID} .bochk-dl-link.is-warn {
+        border-color: #d97706;
+        color: #b45309;
+      }
       #${BAR_ID} .bochk-dl-sep {
         width: 1px;
         height: 14px;
         background: #d9d5d2;
+      }
+      #${BAR_ID} .bochk-dl-opt {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        color: #555;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+      }
+      #${BAR_ID} .bochk-dl-opt input {
+        margin: 0;
+        cursor: pointer;
+        accent-color: #9e1b32;
       }
       #${BAR_ID} .bochk-dl-status {
         margin-left: auto;
         color: #555;
         font-variant-numeric: tabular-nums;
       }
-      #${BAR_ID} .bochk-dl-status.is-error {
-        color: #b42318;
-      }
-      #${BAR_ID} .bochk-dl-status.is-done {
-        color: #157347;
-      }
+      #${BAR_ID} .bochk-dl-status.is-error { color: #b42318; }
+      #${BAR_ID} .bochk-dl-status.is-done { color: #157347; }
       .bochk-dl-cb {
         vertical-align: middle;
         margin: 0 16px 0 0;
@@ -316,9 +453,151 @@
       }
       .bochk-dl-tag.is-loading { color: #666; }
       .bochk-dl-tag.is-ok { color: #157347; }
+      .bochk-dl-tag.is-uploaded { color: #0f766e; }
       .bochk-dl-tag.is-err { color: #b42318; }
+      #${FLOAT_ID} {
+        position: fixed;
+        right: 18px;
+        bottom: 18px;
+        z-index: 9999;
+        display: flex;
+        align-items: center;
+        padding: 4px 6px;
+        background: #fff;
+        border: 1px solid #d9d5d2;
+        border-radius: 999px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+      }
+      #${FLOAT_ID} button {
+        appearance: none;
+        border: 1px solid #9e1b32;
+        background: #9e1b32;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 500;
+        padding: 4px 10px;
+        border-radius: 999px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #${FLOAT_ID} button:hover {
+        background: #841529;
+        border-color: #841529;
+      }
     `;
-    document.head.appendChild(style);
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Post-login auto-navigation to e-Statement page & default first-card search
+  // ---------------------------------------------------------------------------
+  function isAutoJumpEnabled() {
+    try {
+      return localStorage.getItem(STORAGE_AUTO_JUMP) !== '0';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function setAutoJumpEnabled(val) {
+    try {
+      localStorage.setItem(STORAGE_AUTO_JUMP, val ? '1' : '0');
+    } catch (_) {
+      // Ignore storage errors.
+    }
+  }
+
+  function isOnEstatementPath() {
+    return /\/eav\./i.test(location.pathname);
+  }
+
+  function findEstatementNavLink() {
+    const candidates = [...document.querySelectorAll('a, td, li, span, div')].filter(
+      (el) => el.offsetParent !== null && el.children.length <= 2
+    );
+    const re = /^(電子結單\/通知書|电子结单\/通知书|電子結單|电子结单|e-?Statement(\s*\/\s*e-?Advice)?)$/i;
+    const links = candidates.filter((el) => re.test(cleanText(el.textContent)));
+    return links.find((el) => el.tagName === 'A') || links[links.length - 1] || null;
+  }
+
+  function hasLogoutControl() {
+    return [...document.querySelectorAll('a, button, input[type="button"], img')].some((el) => {
+      if (el.offsetParent === null) return false;
+      const text = cleanText(el.textContent || el.value || el.alt || '');
+      return /^(登出|Logout|Log\s*out)$/i.test(text);
+    });
+  }
+
+  function handleNonEstatementPage() {
+    if (/login|logout|signout/i.test(location.pathname)) {
+      try {
+        sessionStorage.removeItem(SESSION_AUTO_JUMPED);
+        sessionStorage.removeItem(SESSION_AUTO_SEARCHED);
+      } catch (_) {
+        // Ignore storage errors.
+      }
+      return;
+    }
+
+    const navLink = findEstatementNavLink();
+    if (!navLink || !hasLogoutControl()) return;
+
+    injectStyles();
+    if (!document.getElementById(FLOAT_ID) && document.body) {
+      const wrap = document.createElement('div');
+      wrap.id = FLOAT_ID;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '直达电子结单';
+      btn.addEventListener('click', () => {
+        try {
+          sessionStorage.removeItem(SESSION_AUTO_SEARCHED);
+        } catch (_) {}
+        navLink.click();
+      });
+      wrap.append(btn);
+      document.body.append(wrap);
+    }
+
+    if (isAutoJumpEnabled()) {
+      let alreadyJumped = false;
+      try {
+        alreadyJumped = sessionStorage.getItem(SESSION_AUTO_JUMPED) === '1';
+      } catch (_) {}
+      if (!alreadyJumped) {
+        try {
+          sessionStorage.setItem(SESSION_AUTO_JUMPED, '1');
+          sessionStorage.removeItem(SESSION_AUTO_SEARCHED);
+        } catch (_) {}
+        navLink.click();
+      }
+    }
+  }
+
+  function maybeAutoSearchDefaultCard(form) {
+    if (!isAutoJumpEnabled()) return;
+    try {
+      if (sessionStorage.getItem(SESSION_AUTO_SEARCHED) === '1') return;
+    } catch (_) {}
+
+    const isSearch = form.querySelector('input[name="hid_str_isSearch"]')?.value;
+    if (isSearch === 'Y') return;
+
+    const existVal = form.querySelector('input[name="hid_str_accStmtExist"]')?.value;
+    const regVal = form.querySelector('input[name="hid_str_accNumReg"]')?.value;
+    if (existVal === 'N' && regVal === 'N') return;
+
+    try {
+      sessionStorage.setItem(SESSION_AUTO_SEARCHED, '1');
+    } catch (_) {}
+
+    const searchBtn = document.querySelector('#btn_search_li a, #btn_search_li');
+    if (searchBtn) {
+      searchBtn.click();
+    } else if (typeof pageWin.sub_step === 'function') {
+      pageWin.sub_step('S');
+    }
   }
 
   function getSelectByName(form, name) {
@@ -392,6 +671,7 @@
         statusEl: null,
         filename: '',
         failed: false,
+        uploaded: false,
       };
       items.push(item);
 
@@ -457,7 +737,7 @@
 
   async function postFormDocument(url, baseEntries, overrides, signal) {
     const params = buildParams(baseEntries, overrides);
-    const res = await fetch(url, {
+    const res = await pageFetch(url, {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -476,8 +756,7 @@
 
   async function fetchStatementPdf(baseEntries, index, signal) {
     const params = buildParams(baseEntries, { hid_str_index: index });
-
-    const res = await fetch(ENDPOINT_PDF, {
+    const res = await pageFetch(ENDPOINT_PDF, {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -513,11 +792,23 @@
   }
 
   function init() {
+    if (!isOnEstatementPath()) {
+      handleNonEstatementPage();
+      return;
+    }
+
     const form = document.forms['form_enquiry'];
     if (!form) return;
 
     const firstLink = document.querySelector('a[onclick*="popupPdf"]');
-    if (!firstLink) return;
+    if (!firstLink) {
+      maybeAutoSearchDefaultCard(form);
+      return;
+    }
+
+    try {
+      sessionStorage.setItem(SESSION_AUTO_SEARCHED, '1');
+    } catch (_) {}
 
     const table = firstLink.closest('table');
     if (!table || document.getElementById(BAR_ID)) return;
@@ -545,7 +836,6 @@
 
     injectStyles();
 
-    // Inject checkboxes and status badges into statement rows.
     for (const item of items) {
       const cb = document.createElement('input');
       cb.type = 'checkbox';
@@ -572,7 +862,6 @@
       }
     }
 
-    // Inject per-year toggle checkboxes into year header rows.
     const yearCheckboxes = new Map();
     for (const [year, group] of yearGroups) {
       if (group.items.length === 0) continue;
@@ -594,7 +883,6 @@
       });
     }
 
-    // Build compact toolbar above the table.
     const bar = document.createElement('div');
     bar.id = BAR_ID;
 
@@ -606,7 +894,7 @@
     btnAllPages.type = 'button';
     btnAllPages.className = 'bochk-dl-link';
     btnAllPages.textContent = '下载全部页';
-    btnAllPages.title = '自动跨页下载当前账户全部结单';
+    btnAllPages.title = '自动跨页下载当前账户全部未入库结单';
     if (!isMultiPage) btnAllPages.style.display = 'none';
 
     const btnLatest = document.createElement('button');
@@ -622,7 +910,7 @@
     btnCategoryLatest.type = 'button';
     btnCategoryLatest.className = 'bochk-dl-link';
     btnCategoryLatest.textContent = `本类全部最新 (${accountOptions.length})`;
-    btnCategoryLatest.title = '依次下载当前分类下所有账户/卡片各自最新 1 份结单';
+    btnCategoryLatest.title = '依次下载当前分类下所有账户/卡片各自最新 1 份未入库结单';
     if (accountOptions.length < 2) btnCategoryLatest.style.display = 'none';
 
     const sep = document.createElement('span');
@@ -644,6 +932,22 @@
     btnRetry.textContent = '仅选失败项';
     btnRetry.style.display = 'none';
 
+    const sep2 = document.createElement('span');
+    sep2.className = 'bochk-dl-sep';
+
+    const btnCards = document.createElement('button');
+    btnCards.type = 'button';
+    btnCards.className = 'bochk-dl-link';
+
+    const autoJumpLabel = document.createElement('label');
+    autoJumpLabel.className = 'bochk-dl-opt';
+    autoJumpLabel.title = '登录后自动跳至电子结单并搜索默认第一张卡';
+    const autoJumpCb = document.createElement('input');
+    autoJumpCb.type = 'checkbox';
+    autoJumpCb.checked = isAutoJumpEnabled();
+    autoJumpCb.addEventListener('change', () => setAutoJumpEnabled(autoJumpCb.checked));
+    autoJumpLabel.append(autoJumpCb, document.createTextNode('登录后直达'));
+
     const statusText = document.createElement('span');
     statusText.className = 'bochk-dl-status';
 
@@ -656,12 +960,17 @@
       btnAll,
       btnNone,
       btnRetry,
+      sep2,
+      btnCards,
+      autoJumpLabel,
       statusText
     );
     table.before(bar);
 
-    let activeTask = null; // 'selected' | 'allPages' | 'latest' | 'categoryLatest' | null
+    let activeTask = null;
     let abortController = null;
+    let uploadedIndex = null;
+    let cardsSyncState = 'idle'; // 'idle' | 'syncing' | 'ok' | 'auth' | 'error'
 
     const actionButtons = [
       { key: 'selected', el: btnSelected },
@@ -673,6 +982,119 @@
     function getSelectedItems() {
       return items.filter((it) => it.checkbox.checked);
     }
+
+    function updateCardsButton() {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      btnCards.classList.remove('is-warn');
+      if (!siteUrl) {
+        btnCards.textContent = '关联账单站';
+        btnCards.title = '配置个人账单站地址，自动标出已入库月份并只勾选未上传项';
+        return;
+      }
+      if (cardsSyncState === 'syncing') {
+        btnCards.textContent = '同步中…';
+        btnCards.title = `正在读取 ${siteUrl}`;
+      } else if (cardsSyncState === 'auth') {
+        btnCards.textContent = '账单站未登录';
+        btnCards.classList.add('is-warn');
+        btnCards.title = `点击打开 ${siteUrl} 登录后再回来点同步（按住 Option/Alt 点击修改地址）`;
+      } else if (cardsSyncState === 'error') {
+        btnCards.textContent = '账单站重试';
+        btnCards.classList.add('is-warn');
+        btnCards.title = `读取 ${siteUrl} 失败，点击重试（按住 Option/Alt 点击修改地址）`;
+      } else {
+        const matched = items.filter((it) => it.uploaded).length;
+        btnCards.textContent = matched > 0 ? `已入库 ${matched} ↻` : '账单站 ↻';
+        btnCards.title = `已关联 ${siteUrl}（点击刷新；按住 Option/Alt 点击修改地址）`;
+      }
+    }
+
+    function applyUploadedIndexToRows() {
+      if (!uploadedIndex) return;
+      for (const item of items) {
+        const uploaded = isUploadedInIndex(uploadedIndex, prefix, item.period);
+        item.uploaded = uploaded;
+        if (uploaded) {
+          item.checkbox.checked = false;
+          if (!item.statusEl.textContent || item.statusEl.classList.contains('is-uploaded')) {
+            setRowStatus(item, 'uploaded', '已入库', '账单站中已存在');
+          }
+        }
+      }
+      updateCardsButton();
+      syncUI();
+    }
+
+    async function syncCardsSite() {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      if (!siteUrl) {
+        uploadedIndex = null;
+        cardsSyncState = 'idle';
+        updateCardsButton();
+        return;
+      }
+      cardsSyncState = 'syncing';
+      updateCardsButton();
+      const res = await fetchCardsUploadedIndex(siteUrl);
+      if (res.ok) {
+        uploadedIndex = res.index;
+        cardsSyncState = 'ok';
+        applyUploadedIndexToRows();
+      } else if (res.authRequired) {
+        uploadedIndex = null;
+        cardsSyncState = 'auth';
+        updateCardsButton();
+      } else {
+        uploadedIndex = null;
+        cardsSyncState = 'error';
+        updateCardsButton();
+      }
+    }
+
+    function promptConfigureCardsSite() {
+      const current = gmGet(GM_CARDS_SITE_URL, '');
+      const input = pageWin.prompt('输入你的账单站地址（如 https://cards.example.com），留空清除关联：', current);
+      if (input === null) return;
+      const normalized = normalizeCardsSiteUrl(input);
+      if (input.trim() && !normalized) {
+        statusText.className = 'bochk-dl-status is-error';
+        statusText.textContent = '网址格式无效';
+        return;
+      }
+      gmSet(GM_CARDS_SITE_URL, normalized);
+      if (!normalized) {
+        uploadedIndex = null;
+        cardsSyncState = 'idle';
+        for (const it of items) {
+          if (it.uploaded) {
+            it.uploaded = false;
+            it.checkbox.checked = true;
+            if (it.statusEl.classList.contains('is-uploaded')) setRowStatus(it, '', '');
+          }
+        }
+        updateCardsButton();
+        syncUI();
+        return;
+      }
+      syncCardsSite();
+    }
+
+    if (typeof GM_registerMenuCommand === 'function') {
+      GM_registerMenuCommand('设置账单站地址', promptConfigureCardsSite);
+    }
+
+    btnCards.addEventListener('click', (e) => {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      if (!siteUrl || e.altKey) {
+        promptConfigureCardsSite();
+        return;
+      }
+      if (cardsSyncState === 'auth') {
+        pageWin.open(`${siteUrl}/`, '_blank');
+        return;
+      }
+      syncCardsSite();
+    });
 
     function syncUI() {
       const running = activeTask !== null;
@@ -707,6 +1129,7 @@
       btnAll.disabled = running;
       btnNone.disabled = running;
       btnRetry.disabled = running;
+      btnCards.disabled = running;
       btnRetry.style.display = failedCount > 0 ? '' : 'none';
 
       for (const it of items) {
@@ -727,9 +1150,7 @@
           );
         }
         await postFormDocument(ENDPOINT_SEARCH, baseFormEntries, {});
-      } catch (_) {
-        // Best-effort restore; ignore network error during cleanup.
-      }
+      } catch (_) {}
     }
 
     async function runTask(taskKey, executor) {
@@ -773,7 +1194,6 @@
       syncUI();
     });
 
-    // 1) Batch download checked items on current page.
     btnSelected.addEventListener('click', () => {
       const queue = getSelectedItems();
       if (activeTask === null && queue.length === 0) return;
@@ -800,7 +1220,7 @@
             setRowStatus(item, 'ok', '已保存', item.filename);
           } catch (err) {
             if (err.name === 'AbortError') {
-              setRowStatus(item, '', '');
+              setRowStatus(item, item.uploaded ? 'uploaded' : '', item.uploaded ? '已入库' : '');
               break;
             }
             failCount++;
@@ -839,11 +1259,11 @@
       });
     });
 
-    // 2) Cross-page batch download for current account (Page 1 -> last page).
     btnAllPages.addEventListener('click', () => {
       runTask('allPages', async (signal) => {
         const nextFilename = createFilenameAllocator();
         let doneCount = 0;
+        let skipUploaded = 0;
         let failCount = 0;
         let pagesDone = 0;
         let consecutiveErrors = 0;
@@ -885,6 +1305,17 @@
               if (signal.aborted) break;
               const item = pageItems[i];
               const filename = nextFilename(prefix, item.period);
+
+              if (uploadedIndex && isUploadedInIndex(uploadedIndex, prefix, item.period)) {
+                skipUploaded++;
+                if (isLivePage) {
+                  item.uploaded = true;
+                  item.checkbox.checked = false;
+                  setRowStatus(item, 'uploaded', '已入库', '账单站中已存在');
+                }
+                continue;
+              }
+
               if (isLivePage) {
                 item.failed = false;
                 setRowStatus(item, 'loading', '下载中…');
@@ -966,23 +1397,26 @@
           }
         }
 
+        const skipTag = skipUploaded > 0 ? `，已入库跳过 ${skipUploaded}` : '';
         if (stoppedEarlyReason) {
           statusText.className = 'bochk-dl-status is-error';
-          statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份）`;
+          statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份${skipTag}）`;
         } else if (signal.aborted) {
           statusText.className = 'bochk-dl-status';
-          statusText.textContent = `已停止（已保存 ${doneCount} 份）`;
+          statusText.textContent = `已停止（已保存 ${doneCount} 份${skipTag}）`;
         } else if (failCount > 0) {
           statusText.className = 'bochk-dl-status is-error';
-          statusText.textContent = `共 ${pagesDone} 页：完成 ${doneCount} 份，失败 ${failCount}`;
+          statusText.textContent = `共 ${pagesDone} 页：完成 ${doneCount} 份，失败 ${failCount}${skipTag}`;
+        } else if (doneCount === 0 && skipUploaded > 0) {
+          statusText.className = 'bochk-dl-status is-done';
+          statusText.textContent = `无需下载（${skipUploaded} 份均已入库）`;
         } else {
           statusText.className = 'bochk-dl-status is-done';
-          statusText.textContent = `全部完成 ${doneCount} 份（${pagesDone} 页）`;
+          statusText.textContent = `全部完成 ${doneCount} 份（${pagesDone} 页${skipTag}）`;
         }
       });
     });
 
-    // 3) Feature A: Download only the latest statement of current account.
     btnLatest.addEventListener('click', () => {
       runTask('latest', async (signal) => {
         let sessionMutated = false;
@@ -1007,9 +1441,7 @@
               signal
             );
             const p1 = parseSearchDocument(doc1, '');
-            if (p1.items.length === 0) {
-              throw new Error('未找到结单');
-            }
+            if (p1.items.length === 0) throw new Error('未找到结单');
             const latest = p1.items[0];
             const filename = createFilenameAllocator()(prefix, latest.period);
             statusText.textContent = `下载最新 ${latest.period}…`;
@@ -1039,7 +1471,6 @@
       });
     });
 
-    // 4) Feature B: Download the latest statement for every account/card in current category.
     btnCategoryLatest.addEventListener('click', () => {
       if (accountOptions.length < 2) return;
 
@@ -1047,12 +1478,12 @@
         const nextFilename = createFilenameAllocator();
         let doneCount = 0;
         let skipCount = 0;
+        let skipUploaded = 0;
         let failCount = 0;
         let consecutiveErrors = 0;
         let stoppedEarlyReason = '';
         let sessionMutated = false;
 
-        // Order currently displayed account first when on Page 1 to save 1 search round-trip.
         const orderedAccounts = [...accountOptions];
         if (currentPageNo === 1 && currentAccountValue) {
           const idx = orderedAccounts.findIndex((a) => a.value === currentAccountValue);
@@ -1072,6 +1503,11 @@
             try {
               if (!sessionMutated && currentPageNo === 1 && acc.value === currentAccountValue) {
                 const latest = items[0];
+                if (uploadedIndex && isUploadedInIndex(uploadedIndex, acc.label, latest.period)) {
+                  skipUploaded++;
+                  setRowStatus(latest, 'uploaded', '已入库', '账单站中已存在');
+                  continue;
+                }
                 const filename = nextFilename(acc.label, latest.period);
                 setRowStatus(latest, 'loading', '下载中…');
                 const buffer = await fetchStatementPdf(baseFormEntries, latest.index, signal);
@@ -1122,6 +1558,10 @@
                 }
 
                 const latest = parsed.items[0];
+                if (uploadedIndex && isUploadedInIndex(uploadedIndex, acc.label, latest.period)) {
+                  skipUploaded++;
+                  continue;
+                }
                 const filename = nextFilename(acc.label, latest.period);
                 const buffer = await fetchStatementPdf(parsed.entries, latest.index, signal);
                 triggerBlobDownload(buffer, filename);
@@ -1153,7 +1593,12 @@
           }
         }
 
-        const skipSuffix = skipCount > 0 ? `，无结单跳过 ${skipCount}` : '';
+        const extra = [
+          skipUploaded > 0 ? `已入库跳过 ${skipUploaded}` : '',
+          skipCount > 0 ? `无结单跳过 ${skipCount}` : '',
+        ].filter(Boolean).join('，');
+        const extraSuffix = extra ? `（${extra}）` : '';
+
         if (stoppedEarlyReason) {
           statusText.className = 'bochk-dl-status is-error';
           statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount}）`;
@@ -1162,15 +1607,20 @@
           statusText.textContent = `已停止（已保存 ${doneCount}/${orderedAccounts.length}）`;
         } else if (failCount > 0) {
           statusText.className = 'bochk-dl-status is-error';
-          statusText.textContent = `本类最新完成 ${doneCount}/${orderedAccounts.length}，失败 ${failCount}${skipSuffix}`;
+          statusText.textContent = `本类最新完成 ${doneCount}/${orderedAccounts.length}，失败 ${failCount}${extraSuffix}`;
+        } else if (doneCount === 0 && skipUploaded > 0) {
+          statusText.className = 'bochk-dl-status is-done';
+          statusText.textContent = `无需下载（${skipUploaded} 张卡最新均已入库）`;
         } else {
           statusText.className = 'bochk-dl-status is-done';
-          statusText.textContent = `本类最新完成 ${doneCount}/${orderedAccounts.length}${skipSuffix}`;
+          statusText.textContent = `本类最新完成 ${doneCount}/${orderedAccounts.length}${extraSuffix}`;
         }
       });
     });
 
+    updateCardsButton();
     syncUI();
+    syncCardsSite();
   }
 
   init();

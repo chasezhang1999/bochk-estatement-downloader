@@ -10,6 +10,10 @@ const {
   createFilenameAllocator,
   buildUniqueFilenames,
   filterAccountOptions,
+  extractLast4Digits,
+  normalizeCardsSiteUrl,
+  buildUploadedIndex,
+  isUploadedInIndex,
 } = require('./bochk-estatement-downloader.user.js');
 
 test('extractPopupIndex parses standard BOCHK onclick handlers', () => {
@@ -88,4 +92,18 @@ test('isPdfBuffer verifies %PDF- magic header and rejects HTML', () => {
 test('cleanText and sanitizeFilenamePart strip bullets and illegal characters', () => {
   assert.equal(cleanText('•  01 月 '), '01 月');
   assert.equal(sanitizeFilenamePart('A:B/C*D?'), 'A-B-C-D');
+});
+
+test('cards site uploaded index matches BOCHK card last-4 + YYYY-MM and skips tombstones/advices', () => {
+  assert.equal(extractLast4Digits('World Mastercard 月結單 1234-5678-9012-0013'), '0013');
+  assert.equal(normalizeCardsSiteUrl('cards.example.com/'), 'https://cards.example.com');
+  assert.equal(normalizeCardsSiteUrl(''), '');
+
+  const idx = buildUploadedIndex({
+    s1: { digits: '0013', statementDate: '2026-10-15' },
+    s2: { digits: '0013', statementDate: '2026-09-15', x: 1 },
+  });
+  assert.equal(isUploadedInIndex(idx, 'World Mastercard 月結單 1234-5678-9012-0013', '2026-10'), true);
+  assert.equal(isUploadedInIndex(idx, 'World Mastercard 月結單 1234-5678-9012-0013', '2026-09'), false);
+  assert.equal(isUploadedInIndex(idx, '信用卡通知書 1234-5678-9012-0013', '2026-10'), false);
 });
