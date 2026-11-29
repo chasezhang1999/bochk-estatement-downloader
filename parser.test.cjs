@@ -7,12 +7,14 @@ const {
   extractYearHeader,
   parsePeriodLabel,
   isPdfBuffer,
+  createFilenameAllocator,
   buildUniqueFilenames,
+  filterAccountOptions,
 } = require('./bochk-estatement-downloader.user.js');
 
 test('extractPopupIndex parses standard BOCHK onclick handlers', () => {
   assert.equal(extractPopupIndex("javascript:popupPdf('0');chengDiv(this);return false;"), '0');
-  assert.equal(extractPopupIndex('popupPdf("12")'), '12');
+  assert.equal(extractPopupIndex('popupPdf("19")'), '19');
   assert.equal(extractPopupIndex('popupPdf(7)'), '7');
   assert.equal(extractPopupIndex('otherFn(1)'), null);
 });
@@ -49,6 +51,29 @@ test('buildUniqueFilenames normalizes NBSP, unsafe chars, and duplicate labels',
     'World Mastercard 月結單 1234-5678_2026-10.pdf',
     'World Mastercard 月結單 1234-5678_2026-10_2.pdf',
     'World Mastercard 月結單 1234-5678_2026-09.pdf',
+  ]);
+});
+
+test('createFilenameAllocator deduplicates across multiple pages and accounts', () => {
+  const next = createFilenameAllocator();
+  assert.equal(next('綜合月結單', '2025-03'), '綜合月結單_2025-03.pdf');
+  assert.equal(next('綜合月結單', '2025-03'), '綜合月結單_2025-03_2.pdf');
+  assert.equal(next('信用卡 A', '2026-10'), '信用卡 A_2026-10.pdf');
+  assert.equal(next('信用卡 B', '2026-10'), '信用卡 B_2026-10.pdf');
+});
+
+test('filterAccountOptions skips empty, placeholder, disabled, and duplicate options', () => {
+  const opts = filterAccountOptions([
+    { value: '', text: '請選擇' },
+    { value: '0', text: 'Please Select' },
+    { value: 'card1', text: 'World Mastercard\u00a0月結單\u00a00001' },
+    { value: 'card1', text: 'Duplicate' },
+    { value: 'card2', text: 'Chill Card 月結單 0002' },
+    { value: 'card3', text: 'Disabled Card', disabled: true },
+  ]);
+  assert.deepEqual(opts, [
+    { value: 'card1', label: 'World Mastercard 月結單 0001' },
+    { value: 'card2', label: 'Chill Card 月結單 0002' },
   ]);
 });
 

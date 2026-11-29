@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         中银香港电子结单批量下载
 // @namespace    chase.bochk-estatement-downloader
-// @version      0.1.0
-// @description  在中银香港网上银行「查询结单/通知书」页面批量串行下载 PDF 结单，按结单类别与年月自动命名，无需逐个弹出预览窗。
+// @version      0.2.0
+// @description  在中银香港网上银行「查询结单/通知书」页面批量串行下载 PDF 结单，支持跨页全量下载、一键下载最新月结单与本分类全部账户最新月结单，并按结单类别与年月自动命名。
 // @license      MIT
 // @match        https://its.bochk.com/eav.*
 // @run-at       document-idle
@@ -17,9 +17,12 @@
   'use strict';
 
   const ENDPOINT_PDF = '/eav.enquiryPopupForiPadAndiPhone.do';
+  const ENDPOINT_SEARCH = '/eav.enquiry_Search.do';
+  const ENDPOINT_ENQUIRY = '/eav.enquiry.do';
   const DOWNLOAD_DELAY_MS = 1300;
   const REVOKE_DELAY_MS = 15000;
   const MAX_CONSECUTIVE_ERRORS = 2;
+  const MAX_PAGES = 20;
   const STYLE_ID = 'bochk-dl-style';
   const BAR_ID = 'bochk-dl-bar';
 
@@ -102,7 +105,7 @@
       return rest ? `${ym}_${rest}` : ym;
     }
 
-    // English month (+ optional day): "Oct", "October", "15 Oct", "Oct 15"
+    // English month (+ optional day): "Oct", "October", "Oct 15"
     m = label.match(/^([A-Za-z]{3,9})(?:\s+(\d{1,2}))?(.*)$/);
     if (m && currentYear) {
       const mm = EN_MONTHS[m[1].toLowerCase()];
@@ -113,6 +116,7 @@
       }
     }
 
+    // English day + month: "15 Oct"
     m = label.match(/^(\d{1,2})\s+([A-Za-z]{3,9})(.*)$/);
     if (m && currentYear) {
       const mm = EN_MONTHS[m[2].toLowerCase()];
@@ -139,16 +143,35 @@
     );
   }
 
+  function createFilenameAllocator(sharedCounts = new Map()) {
+    return (prefix, period) => {
+      const safePrefix = sanitizeFilenamePart(prefix, 110) || 'BOCHK_eStatement';
+      const base = `${safePrefix}_${period}`;
+      const count = (sharedCounts.get(base) || 0) + 1;
+      sharedCounts.set(base, count);
+      return count === 1 ? `${base}.pdf` : `${base}_${count}.pdf`;
+    };
+  }
+
   function buildUniqueFilenames(items, prefix) {
-    const safePrefix = sanitizeFilenamePart(prefix, 110) || 'BOCHK_eStatement';
-    const counts = new Map();
-    return items.map((item) => {
-      const base = `${safePrefix}_${item.period}`;
-      const count = (counts.get(base) || 0) + 1;
-      counts.set(base, count);
-      const name = count === 1 ? `${base}.pdf` : `${base}_${count}.pdf`;
-      return name;
-    });
+    const nextName = createFilenameAllocator();
+    return items.map((item) => nextName(prefix, item.period));
+  }
+
+  function filterAccountOptions(options) {
+    const seen = new Set();
+    const valid = [];
+    for (const opt of options || []) {
+      if (opt.disabled) continue;
+      const value = String(opt.value ?? '').trim();
+      const label = cleanText(opt.text ?? opt.label ?? '');
+      if (!value || !label) continue;
+      if (/^(請選擇|请选择|please select|select|-+)$/i.test(label)) continue;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      valid.push({ value, label });
+    }
+    return valid;
   }
 
   // Export pure helpers for unit tests in Node.js without affecting browser runtime.
@@ -160,7 +183,9 @@
       extractYearHeader,
       parsePeriodLabel,
       isPdfBuffer,
+      createFilenameAllocator,
       buildUniqueFilenames,
+      filterAccountOptions,
     };
     return;
   }
@@ -192,7 +217,7 @@
         display: flex;
         align-items: center;
         flex-wrap: wrap;
-        gap: 8px;
+        gap: 6px;
         margin: 8px 0 6px;
         padding: 6px 10px;
         background: #f8f7f6;
@@ -213,22 +238,27 @@
         padding: 4px 10px;
         border-radius: 3px;
         cursor: pointer;
+        white-space: nowrap;
       }
       #${BAR_ID} .bochk-dl-btn:hover:not(:disabled) {
         background: #841529;
         border-color: #841529;
       }
       #${BAR_ID} .bochk-dl-btn:disabled {
-        opacity: 0.5;
+        opacity: 0.45;
         cursor: not-allowed;
       }
-      #${BAR_ID} .bochk-dl-btn.is-stop {
-        background: #555;
-        border-color: #555;
+      #${BAR_ID} .bochk-dl-btn.is-stop,
+      #${BAR_ID} .bochk-dl-link.is-stop {
+        background: #4b4b4b;
+        border-color: #4b4b4b;
+        color: #fff;
+        font-weight: 500;
       }
-      #${BAR_ID} .bochk-dl-btn.is-stop:hover {
-        background: #3d3d3d;
-        border-color: #3d3d3d;
+      #${BAR_ID} .bochk-dl-btn.is-stop:hover,
+      #${BAR_ID} .bochk-dl-link.is-stop:hover {
+        background: #333;
+        border-color: #333;
       }
       #${BAR_ID} .bochk-dl-link {
         appearance: none;
@@ -236,9 +266,10 @@
         background: #fff;
         color: #333;
         font-size: 12px;
-        padding: 3px 8px;
+        padding: 4px 8px;
         border-radius: 3px;
         cursor: pointer;
+        white-space: nowrap;
       }
       #${BAR_ID} .bochk-dl-link:hover:not(:disabled) {
         background: #f0ece9;
@@ -290,19 +321,47 @@
     document.head.appendChild(style);
   }
 
+  function getSelectByName(form, name) {
+    return form?.querySelector(`select[name="${name}"]`) || null;
+  }
+
   function getFilenamePrefix(form) {
-    const stmtSelect = form.elements['sel_str_stmtAccType'];
-    const typeSelect = form.elements['sel_str_type'];
+    const stmtSelect = getSelectByName(form, 'sel_str_stmtAccType');
+    const typeSelect = getSelectByName(form, 'sel_str_type');
     const stmtText = stmtSelect?.selectedOptions?.[0]?.text || '';
     const typeText = typeSelect?.selectedOptions?.[0]?.text || '';
     return cleanText(stmtText) || cleanText(typeText) || 'BOCHK_eStatement';
   }
 
-  function collectItems(table) {
+  function serializeFormEntries(form) {
+    const entries = [];
+    for (const el of [...form.elements]) {
+      if (!el.name || el.disabled) continue;
+      const tag = el.tagName.toLowerCase();
+      const type = (el.type || '').toLowerCase();
+      if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+        if (!el.checked) continue;
+      }
+      if (tag === 'input' && ['submit', 'button', 'image', 'file', 'reset'].includes(type)) {
+        continue;
+      }
+      if (tag === 'button') continue;
+      if (tag === 'select' && el.multiple) {
+        for (const opt of [...el.options]) {
+          if (opt.selected) entries.push([el.name, opt.value]);
+        }
+        continue;
+      }
+      entries.push([el.name, el.value]);
+    }
+    return entries;
+  }
+
+  function collectItems(table, initialYear = '') {
     const rows = [...table.querySelectorAll('tr')];
     const items = [];
     const yearGroups = new Map();
-    let currentYear = '';
+    let currentYear = initialYear;
 
     for (const tr of rows) {
       const link = tr.querySelector('a[onclick*="popupPdf"]');
@@ -341,7 +400,35 @@
       }
     }
 
-    return { items, yearGroups };
+    return { items, yearGroups, lastYear: currentYear };
+  }
+
+  function hasNextPageControl(doc) {
+    return Boolean(
+      doc.getElementById('nextPage_li') ||
+      doc.querySelector('a[onclick*="sub_step(\'N\')"], a[onclick*=\'sub_step("N")\']')
+    );
+  }
+
+  function parseSearchDocument(doc, initialYear = '') {
+    const form = doc.forms?.['form_enquiry'] || doc.querySelector('form[name="form_enquiry"]');
+    const firstLink = doc.querySelector('a[onclick*="popupPdf"]');
+    const table = firstLink?.closest('table') || null;
+    const collected = table
+      ? collectItems(table, initialYear)
+      : { items: [], yearGroups: new Map(), lastYear: initialYear };
+    const pageNoInput = form?.querySelector('input[name="hid_str_pageNo"]');
+    const pageNo = parseInt(pageNoInput?.value || '1', 10) || 1;
+
+    return {
+      form,
+      entries: form ? serializeFormEntries(form) : [],
+      items: collected.items,
+      lastYear: collected.lastYear,
+      pageNo,
+      hasNext: hasNextPageControl(doc),
+      prefix: form ? getFilenamePrefix(form) : 'BOCHK_eStatement',
+    };
   }
 
   function triggerBlobDownload(buffer, filename) {
@@ -357,12 +444,38 @@
     setTimeout(() => URL.revokeObjectURL(url), REVOKE_DELAY_MS);
   }
 
-  async function fetchStatementPdf(baseFormEntries, index, signal) {
+  function buildParams(baseEntries, overrides = {}) {
     const params = new URLSearchParams();
-    for (const [k, v] of baseFormEntries) {
+    for (const [k, v] of baseEntries) {
       params.append(k, String(v));
     }
-    params.set('hid_str_index', index);
+    for (const [k, v] of Object.entries(overrides)) {
+      params.set(k, String(v));
+    }
+    return params;
+  }
+
+  async function postFormDocument(url, baseEntries, overrides, signal) {
+    const params = buildParams(baseEntries, overrides);
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const html = await res.text();
+    if (/登[入錄]網上銀行|session\s*timeout|連線逾時|会话超时/i.test(html.slice(0, 1500)) && !/form_enquiry/.test(html)) {
+      throw new Error('会话可能已超时');
+    }
+    return new DOMParser().parseFromString(html, 'text/html');
+  }
+
+  async function fetchStatementPdf(baseEntries, index, signal) {
+    const params = buildParams(baseEntries, { hid_str_index: index });
 
     const res = await fetch(ENDPOINT_PDF, {
       method: 'POST',
@@ -393,7 +506,7 @@
   }
 
   function setRowStatus(item, state, text, title = '') {
-    if (!item.statusEl) return;
+    if (!item?.statusEl) return;
     item.statusEl.className = 'bochk-dl-tag' + (state ? ` is-${state}` : '');
     item.statusEl.textContent = text;
     item.statusEl.title = title;
@@ -409,11 +522,22 @@
     const table = firstLink.closest('table');
     if (!table || document.getElementById(BAR_ID)) return;
 
-    const { items, yearGroups } = collectItems(table);
+    const { items, yearGroups, lastYear: currentLastYear } = collectItems(table);
     if (items.length === 0) return;
 
-    const baseFormEntries = [...new FormData(form).entries()];
+    const baseFormEntries = serializeFormEntries(form);
+    const currentPageNo = parseInt(form.querySelector('input[name="hid_str_pageNo"]')?.value || '1', 10) || 1;
+    const hasNext = hasNextPageControl(document);
+    const isMultiPage = hasNext || currentPageNo > 1;
     const prefix = getFilenamePrefix(form);
+
+    const stmtSelect = getSelectByName(form, 'sel_str_stmtAccType');
+    const accountOptions = stmtSelect ? filterAccountOptions([...stmtSelect.options]) : [];
+    const currentAccountValue = stmtSelect ? String(stmtSelect.value || '').trim() : '';
+    const needsEnquiryReload = Boolean(
+      stmtSelect && /sub_step\s*\(\s*['"]T['"]\s*\)|enquiry\.do/i.test(stmtSelect.getAttribute('onchange') || '')
+    );
+
     const filenames = buildUniqueFilenames(items, prefix);
     items.forEach((item, i) => {
       item.filename = filenames[i];
@@ -437,7 +561,6 @@
       const li = item.link.querySelector('li');
       const container = item.link.parentElement;
       if (li && container) {
-        // Leave enough gap between checkbox and <a> so unread list bullets (•) do not overlap.
         container.style.display = 'flex';
         container.style.alignItems = 'center';
         container.style.marginLeft = '12px';
@@ -467,7 +590,7 @@
         for (const it of group.items) {
           it.checkbox.checked = ycb.checked;
         }
-        syncSelectionUI();
+        syncUI();
       });
     }
 
@@ -475,9 +598,32 @@
     const bar = document.createElement('div');
     bar.id = BAR_ID;
 
-    const btnDownload = document.createElement('button');
-    btnDownload.type = 'button';
-    btnDownload.className = 'bochk-dl-btn';
+    const btnSelected = document.createElement('button');
+    btnSelected.type = 'button';
+    btnSelected.className = 'bochk-dl-btn';
+
+    const btnAllPages = document.createElement('button');
+    btnAllPages.type = 'button';
+    btnAllPages.className = 'bochk-dl-link';
+    btnAllPages.textContent = '下载全部页';
+    btnAllPages.title = '自动跨页下载当前账户全部结单';
+    if (!isMultiPage) btnAllPages.style.display = 'none';
+
+    const btnLatest = document.createElement('button');
+    btnLatest.type = 'button';
+    btnLatest.className = 'bochk-dl-link';
+    const latestLabel = currentPageNo === 1 ? `下载最新 (${items[0].period})` : '下载最新';
+    btnLatest.textContent = latestLabel;
+    btnLatest.title = currentPageNo === 1
+      ? `下载当前账户最新 1 份：${items[0].filename}`
+      : '下载当前账户第 1 页最新 1 份结单';
+
+    const btnCategoryLatest = document.createElement('button');
+    btnCategoryLatest.type = 'button';
+    btnCategoryLatest.className = 'bochk-dl-link';
+    btnCategoryLatest.textContent = `本类全部最新 (${accountOptions.length})`;
+    btnCategoryLatest.title = '依次下载当前分类下所有账户/卡片各自最新 1 份结单';
+    if (accountOptions.length < 2) btnCategoryLatest.style.display = 'none';
 
     const sep = document.createElement('span');
     sep.className = 'bochk-dl-sep';
@@ -501,17 +647,35 @@
     const statusText = document.createElement('span');
     statusText.className = 'bochk-dl-status';
 
-    bar.append(btnDownload, sep, btnAll, btnNone, btnRetry, statusText);
+    bar.append(
+      btnSelected,
+      btnAllPages,
+      btnLatest,
+      btnCategoryLatest,
+      sep,
+      btnAll,
+      btnNone,
+      btnRetry,
+      statusText
+    );
     table.before(bar);
 
-    let running = false;
+    let activeTask = null; // 'selected' | 'allPages' | 'latest' | 'categoryLatest' | null
     let abortController = null;
+
+    const actionButtons = [
+      { key: 'selected', el: btnSelected },
+      { key: 'allPages', el: btnAllPages },
+      { key: 'latest', el: btnLatest },
+      { key: 'categoryLatest', el: btnCategoryLatest },
+    ];
 
     function getSelectedItems() {
       return items.filter((it) => it.checkbox.checked);
     }
 
-    function syncSelectionUI() {
+    function syncUI() {
+      const running = activeTask !== null;
       const selectedCount = getSelectedItems().length;
       const failedCount = items.filter((it) => it.failed).length;
 
@@ -523,15 +687,28 @@
         ycb.indeterminate = checkedInYear > 0 && checkedInYear < group.items.length;
       }
 
-      if (!running) {
-        btnDownload.textContent = `批量下载 (${selectedCount})`;
-        btnDownload.disabled = selectedCount === 0;
-        btnDownload.classList.remove('is-stop');
+      btnSelected.textContent = activeTask === 'selected' ? '停止' : `批量下载 (${selectedCount})`;
+      btnAllPages.textContent = activeTask === 'allPages' ? '停止' : '下载全部页';
+      btnLatest.textContent = activeTask === 'latest' ? '停止' : latestLabel;
+      btnCategoryLatest.textContent = activeTask === 'categoryLatest'
+        ? '停止'
+        : `本类全部最新 (${accountOptions.length})`;
+
+      for (const { key, el } of actionButtons) {
+        const isCurrent = activeTask === key;
+        el.classList.toggle('is-stop', isCurrent);
+        if (running) {
+          el.disabled = !isCurrent;
+        } else {
+          el.disabled = key === 'selected' && selectedCount === 0;
+        }
       }
+
       btnAll.disabled = running;
       btnNone.disabled = running;
       btnRetry.disabled = running;
       btnRetry.style.display = failedCount > 0 ? '' : 'none';
+
       for (const it of items) {
         it.checkbox.disabled = running;
       }
@@ -540,110 +717,460 @@
       }
     }
 
+    async function restoreSessionState(didSwitchAccount = false) {
+      try {
+        if (didSwitchAccount && needsEnquiryReload && currentAccountValue) {
+          await postFormDocument(
+            ENDPOINT_ENQUIRY,
+            baseFormEntries,
+            { sel_str_stmtAccType: currentAccountValue, hid_str_isSearch: '', hid_str_changeFlag: '' }
+          );
+        }
+        await postFormDocument(ENDPOINT_SEARCH, baseFormEntries, {});
+      } catch (_) {
+        // Best-effort restore; ignore network error during cleanup.
+      }
+    }
+
+    async function runTask(taskKey, executor) {
+      if (activeTask === taskKey) {
+        abortController?.abort();
+        return;
+      }
+      if (activeTask !== null) return;
+
+      activeTask = taskKey;
+      abortController = new AbortController();
+      const { signal } = abortController;
+      statusText.className = 'bochk-dl-status';
+      syncUI();
+
+      try {
+        await executor(signal);
+      } finally {
+        activeTask = null;
+        abortController = null;
+        syncUI();
+      }
+    }
+
     for (const it of items) {
-      it.checkbox.addEventListener('change', syncSelectionUI);
+      it.checkbox.addEventListener('change', syncUI);
     }
 
     btnAll.addEventListener('click', () => {
       items.forEach((it) => { it.checkbox.checked = true; });
-      syncSelectionUI();
+      syncUI();
     });
 
     btnNone.addEventListener('click', () => {
       items.forEach((it) => { it.checkbox.checked = false; });
-      syncSelectionUI();
+      syncUI();
     });
 
     btnRetry.addEventListener('click', () => {
       items.forEach((it) => { it.checkbox.checked = it.failed; });
-      syncSelectionUI();
+      syncUI();
     });
 
-    btnDownload.addEventListener('click', async () => {
-      if (running) {
-        abortController?.abort();
-        return;
-      }
-
+    // 1) Batch download checked items on current page.
+    btnSelected.addEventListener('click', () => {
       const queue = getSelectedItems();
-      if (queue.length === 0) return;
+      if (activeTask === null && queue.length === 0) return;
 
-      running = true;
-      abortController = new AbortController();
-      const { signal } = abortController;
+      runTask('selected', async (signal) => {
+        let doneCount = 0;
+        let failCount = 0;
+        let consecutiveErrors = 0;
+        let stoppedEarlyReason = '';
 
-      btnDownload.textContent = '停止';
-      btnDownload.classList.add('is-stop');
-      btnDownload.disabled = false;
-      syncSelectionUI();
+        for (let i = 0; i < queue.length; i++) {
+          if (signal.aborted) break;
+          const item = queue[i];
+          item.failed = false;
+          setRowStatus(item, 'loading', '下载中…');
+          statusText.textContent = `${i + 1}/${queue.length} ${item.period}`;
 
-      let doneCount = 0;
-      let failCount = 0;
-      let consecutiveErrors = 0;
-      let stoppedEarlyReason = '';
+          try {
+            const buffer = await fetchStatementPdf(baseFormEntries, item.index, signal);
+            triggerBlobDownload(buffer, item.filename);
+            doneCount++;
+            consecutiveErrors = 0;
+            item.checkbox.checked = false;
+            setRowStatus(item, 'ok', '已保存', item.filename);
+          } catch (err) {
+            if (err.name === 'AbortError') {
+              setRowStatus(item, '', '');
+              break;
+            }
+            failCount++;
+            consecutiveErrors++;
+            item.failed = true;
+            const reason = err?.message || '下载失败';
+            setRowStatus(item, 'err', `失败：${reason}`, reason);
+            if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+              stoppedEarlyReason = `连续失败 ${consecutiveErrors} 次（${reason}），已暂停`;
+              break;
+            }
+          }
 
-      statusText.className = 'bochk-dl-status';
+          if (i < queue.length - 1 && !signal.aborted) {
+            try {
+              await sleep(DOWNLOAD_DELAY_MS, signal);
+            } catch (err) {
+              if (err.name === 'AbortError') break;
+            }
+          }
+        }
 
-      for (let i = 0; i < queue.length; i++) {
-        if (signal.aborted) break;
-        const item = queue[i];
-        item.failed = false;
-        setRowStatus(item, 'loading', '下载中…');
-        statusText.textContent = `${i + 1}/${queue.length} ${item.period}`;
+        if (stoppedEarlyReason) {
+          statusText.className = 'bochk-dl-status is-error';
+          statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount}）`;
+        } else if (signal.aborted) {
+          statusText.className = 'bochk-dl-status';
+          statusText.textContent = `已停止（已保存 ${doneCount}/${queue.length}）`;
+        } else if (failCount > 0) {
+          statusText.className = 'bochk-dl-status is-error';
+          statusText.textContent = `完成 ${doneCount}/${queue.length}，失败 ${failCount}`;
+        } else {
+          statusText.className = 'bochk-dl-status is-done';
+          statusText.textContent = `全部完成 ${doneCount}/${queue.length}`;
+        }
+      });
+    });
+
+    // 2) Cross-page batch download for current account (Page 1 -> last page).
+    btnAllPages.addEventListener('click', () => {
+      runTask('allPages', async (signal) => {
+        const nextFilename = createFilenameAllocator();
+        let doneCount = 0;
+        let failCount = 0;
+        let pagesDone = 0;
+        let consecutiveErrors = 0;
+        let stoppedEarlyReason = '';
+        let sessionMutated = false;
 
         try {
-          const buffer = await fetchStatementPdf(baseFormEntries, item.index, signal);
-          triggerBlobDownload(buffer, item.filename);
-          doneCount++;
-          consecutiveErrors = 0;
-          item.checkbox.checked = false;
-          setRowStatus(item, 'ok', '已保存', item.filename);
+          let pageNo = 1;
+          let pageEntries = baseFormEntries;
+          let pageItems = null;
+          let pageHasNext = false;
+          let carryYear = '';
+          let isLivePage = false;
+
+          if (currentPageNo === 1) {
+            pageItems = items;
+            pageHasNext = hasNext;
+            carryYear = currentLastYear;
+            isLivePage = true;
+          } else {
+            sessionMutated = true;
+            statusText.textContent = '加载第 1 页…';
+            const doc1 = await postFormDocument(
+              ENDPOINT_SEARCH,
+              baseFormEntries,
+              { hid_str_isSearch: 'Y', hid_str_pageNo: '1' },
+              signal
+            );
+            const p1 = parseSearchDocument(doc1, '');
+            pageEntries = p1.entries;
+            pageItems = p1.items;
+            pageHasNext = p1.hasNext;
+            carryYear = p1.lastYear;
+          }
+
+          while (pageItems && pageItems.length > 0 && pageNo <= MAX_PAGES && !signal.aborted) {
+            pagesDone = pageNo;
+            for (let i = 0; i < pageItems.length; i++) {
+              if (signal.aborted) break;
+              const item = pageItems[i];
+              const filename = nextFilename(prefix, item.period);
+              if (isLivePage) {
+                item.failed = false;
+                setRowStatus(item, 'loading', '下载中…');
+              }
+              statusText.textContent = `第 ${pageNo} 页 · ${i + 1}/${pageItems.length} · ${item.period}`;
+
+              try {
+                const buffer = await fetchStatementPdf(pageEntries, item.index, signal);
+                triggerBlobDownload(buffer, filename);
+                doneCount++;
+                consecutiveErrors = 0;
+                if (isLivePage) {
+                  item.checkbox.checked = false;
+                  setRowStatus(item, 'ok', '已保存', filename);
+                }
+              } catch (err) {
+                if (err.name === 'AbortError') {
+                  if (isLivePage) setRowStatus(item, '', '');
+                  break;
+                }
+                failCount++;
+                consecutiveErrors++;
+                const reason = err?.message || '下载失败';
+                if (isLivePage) {
+                  item.failed = true;
+                  setRowStatus(item, 'err', `失败：${reason}`, reason);
+                }
+                if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                  stoppedEarlyReason = `连续失败 ${consecutiveErrors} 次（${reason}），已暂停`;
+                  break;
+                }
+              }
+
+              const hasMoreAfterThis = i < pageItems.length - 1 || pageHasNext;
+              if (hasMoreAfterThis && !signal.aborted) {
+                try {
+                  await sleep(DOWNLOAD_DELAY_MS, signal);
+                } catch (err) {
+                  if (err.name === 'AbortError') break;
+                }
+              }
+            }
+
+            if (signal.aborted || stoppedEarlyReason || !pageHasNext) break;
+
+            const nextPageNo = pageNo + 1;
+            sessionMutated = true;
+            statusText.textContent = `加载第 ${nextPageNo} 页…`;
+            try {
+              const nextDoc = await postFormDocument(
+                ENDPOINT_SEARCH,
+                pageEntries,
+                { hid_str_isSearch: 'Y', hid_str_pageNo: String(nextPageNo) },
+                signal
+              );
+              const parsed = parseSearchDocument(nextDoc, carryYear);
+              if (parsed.items.length === 0 || parsed.pageNo === pageNo) {
+                break;
+              }
+              pageNo = nextPageNo;
+              pageEntries = parsed.entries;
+              pageItems = parsed.items;
+              pageHasNext = parsed.hasNext;
+              carryYear = parsed.lastYear;
+              isLivePage = false;
+            } catch (err) {
+              if (err.name === 'AbortError') break;
+              stoppedEarlyReason = `翻到第 ${nextPageNo} 页失败（${err?.message || '请求错误'}）`;
+              break;
+            }
+          }
         } catch (err) {
-          if (err.name === 'AbortError') {
-            setRowStatus(item, '', '');
-            break;
+          if (err.name !== 'AbortError') {
+            stoppedEarlyReason = err?.message || '加载失败';
           }
-          failCount++;
-          consecutiveErrors++;
-          item.failed = true;
-          const reason = err?.message || '下载失败';
-          setRowStatus(item, 'err', `失败：${reason}`, reason);
-          if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-            stoppedEarlyReason = `连续失败 ${consecutiveErrors} 次（${reason}），已暂停`;
-            break;
+        } finally {
+          if (sessionMutated) {
+            await restoreSessionState(false);
           }
         }
 
-        if (i < queue.length - 1 && !signal.aborted) {
-          try {
-            await sleep(DOWNLOAD_DELAY_MS, signal);
-          } catch (err) {
-            if (err.name === 'AbortError') break;
-          }
+        if (stoppedEarlyReason) {
+          statusText.className = 'bochk-dl-status is-error';
+          statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份）`;
+        } else if (signal.aborted) {
+          statusText.className = 'bochk-dl-status';
+          statusText.textContent = `已停止（已保存 ${doneCount} 份）`;
+        } else if (failCount > 0) {
+          statusText.className = 'bochk-dl-status is-error';
+          statusText.textContent = `共 ${pagesDone} 页：完成 ${doneCount} 份，失败 ${failCount}`;
+        } else {
+          statusText.className = 'bochk-dl-status is-done';
+          statusText.textContent = `全部完成 ${doneCount} 份（${pagesDone} 页）`;
         }
-      }
-
-      running = false;
-      abortController = null;
-
-      if (stoppedEarlyReason) {
-        statusText.className = 'bochk-dl-status is-error';
-        statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount}）`;
-      } else if (signal.aborted) {
-        statusText.className = 'bochk-dl-status';
-        statusText.textContent = `已停止（已保存 ${doneCount}/${queue.length}）`;
-      } else if (failCount > 0) {
-        statusText.className = 'bochk-dl-status is-error';
-        statusText.textContent = `完成 ${doneCount}/${queue.length}，失败 ${failCount}`;
-      } else {
-        statusText.className = 'bochk-dl-status is-done';
-        statusText.textContent = `全部完成 ${doneCount}/${queue.length}`;
-      }
-
-      syncSelectionUI();
+      });
     });
 
-    syncSelectionUI();
+    // 3) Feature A: Download only the latest statement of current account.
+    btnLatest.addEventListener('click', () => {
+      runTask('latest', async (signal) => {
+        let sessionMutated = false;
+        try {
+          if (currentPageNo === 1) {
+            const latest = items[0];
+            latest.failed = false;
+            setRowStatus(latest, 'loading', '下载中…');
+            statusText.textContent = `下载最新 ${latest.period}…`;
+            const buffer = await fetchStatementPdf(baseFormEntries, latest.index, signal);
+            triggerBlobDownload(buffer, latest.filename);
+            setRowStatus(latest, 'ok', '已保存', latest.filename);
+            statusText.className = 'bochk-dl-status is-done';
+            statusText.textContent = `已保存最新 ${latest.period}`;
+          } else {
+            sessionMutated = true;
+            statusText.textContent = '获取第 1 页最新结单…';
+            const doc1 = await postFormDocument(
+              ENDPOINT_SEARCH,
+              baseFormEntries,
+              { hid_str_isSearch: 'Y', hid_str_pageNo: '1' },
+              signal
+            );
+            const p1 = parseSearchDocument(doc1, '');
+            if (p1.items.length === 0) {
+              throw new Error('未找到结单');
+            }
+            const latest = p1.items[0];
+            const filename = createFilenameAllocator()(prefix, latest.period);
+            statusText.textContent = `下载最新 ${latest.period}…`;
+            const buffer = await fetchStatementPdf(p1.entries, latest.index, signal);
+            triggerBlobDownload(buffer, filename);
+            statusText.className = 'bochk-dl-status is-done';
+            statusText.textContent = `已保存最新 ${latest.period}`;
+          }
+        } catch (err) {
+          if (err.name === 'AbortError') {
+            if (currentPageNo === 1) setRowStatus(items[0], '', '');
+            statusText.textContent = '已停止';
+          } else {
+            const reason = err?.message || '下载失败';
+            if (currentPageNo === 1) {
+              items[0].failed = true;
+              setRowStatus(items[0], 'err', `失败：${reason}`, reason);
+            }
+            statusText.className = 'bochk-dl-status is-error';
+            statusText.textContent = `下载最新失败：${reason}`;
+          }
+        } finally {
+          if (sessionMutated) {
+            await restoreSessionState(false);
+          }
+        }
+      });
+    });
+
+    // 4) Feature B: Download the latest statement for every account/card in current category.
+    btnCategoryLatest.addEventListener('click', () => {
+      if (accountOptions.length < 2) return;
+
+      runTask('categoryLatest', async (signal) => {
+        const nextFilename = createFilenameAllocator();
+        let doneCount = 0;
+        let skipCount = 0;
+        let failCount = 0;
+        let consecutiveErrors = 0;
+        let stoppedEarlyReason = '';
+        let sessionMutated = false;
+
+        // Order currently displayed account first when on Page 1 to save 1 search round-trip.
+        const orderedAccounts = [...accountOptions];
+        if (currentPageNo === 1 && currentAccountValue) {
+          const idx = orderedAccounts.findIndex((a) => a.value === currentAccountValue);
+          if (idx > 0) {
+            const [cur] = orderedAccounts.splice(idx, 1);
+            orderedAccounts.unshift(cur);
+          }
+        }
+
+        try {
+          for (let i = 0; i < orderedAccounts.length; i++) {
+            if (signal.aborted) break;
+            const acc = orderedAccounts[i];
+            const shortLabel = acc.label.length > 24 ? `${acc.label.slice(0, 24)}…` : acc.label;
+            statusText.textContent = `本类最新 ${i + 1}/${orderedAccounts.length} · ${shortLabel}`;
+
+            try {
+              if (!sessionMutated && currentPageNo === 1 && acc.value === currentAccountValue) {
+                const latest = items[0];
+                const filename = nextFilename(acc.label, latest.period);
+                setRowStatus(latest, 'loading', '下载中…');
+                const buffer = await fetchStatementPdf(baseFormEntries, latest.index, signal);
+                triggerBlobDownload(buffer, filename);
+                setRowStatus(latest, 'ok', '已保存', filename);
+                doneCount++;
+                consecutiveErrors = 0;
+              } else {
+                sessionMutated = true;
+                let searchEntries = baseFormEntries;
+                if (needsEnquiryReload) {
+                  const preDoc = await postFormDocument(
+                    ENDPOINT_ENQUIRY,
+                    baseFormEntries,
+                    {
+                      sel_str_stmtAccType: acc.value,
+                      hid_str_isSearch: '',
+                      hid_str_changeFlag: '',
+                    },
+                    signal
+                  );
+                  const preForm = preDoc.forms?.['form_enquiry'] || preDoc.querySelector('form[name="form_enquiry"]');
+                  if (preForm) {
+                    const existVal = preForm.querySelector('input[name="hid_str_accStmtExist"]')?.value;
+                    const regVal = preForm.querySelector('input[name="hid_str_accNumReg"]')?.value;
+                    if (existVal === 'N' && regVal === 'N') {
+                      skipCount++;
+                      continue;
+                    }
+                    searchEntries = serializeFormEntries(preForm);
+                  }
+                }
+
+                const searchDoc = await postFormDocument(
+                  ENDPOINT_SEARCH,
+                  searchEntries,
+                  {
+                    sel_str_stmtAccType: acc.value,
+                    hid_str_isSearch: 'Y',
+                    hid_str_pageNo: '1',
+                  },
+                  signal
+                );
+                const parsed = parseSearchDocument(searchDoc, '');
+                if (parsed.items.length === 0) {
+                  skipCount++;
+                  continue;
+                }
+
+                const latest = parsed.items[0];
+                const filename = nextFilename(acc.label, latest.period);
+                const buffer = await fetchStatementPdf(parsed.entries, latest.index, signal);
+                triggerBlobDownload(buffer, filename);
+                doneCount++;
+                consecutiveErrors = 0;
+              }
+            } catch (err) {
+              if (err.name === 'AbortError') break;
+              failCount++;
+              consecutiveErrors++;
+              const reason = err?.message || '下载失败';
+              if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                stoppedEarlyReason = `连续失败 ${consecutiveErrors} 次（${reason}），已暂停`;
+                break;
+              }
+            }
+
+            if (i < orderedAccounts.length - 1 && !signal.aborted) {
+              try {
+                await sleep(DOWNLOAD_DELAY_MS, signal);
+              } catch (err) {
+                if (err.name === 'AbortError') break;
+              }
+            }
+          }
+        } finally {
+          if (sessionMutated) {
+            await restoreSessionState(true);
+          }
+        }
+
+        const skipSuffix = skipCount > 0 ? `，无结单跳过 ${skipCount}` : '';
+        if (stoppedEarlyReason) {
+          statusText.className = 'bochk-dl-status is-error';
+          statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount}）`;
+        } else if (signal.aborted) {
+          statusText.className = 'bochk-dl-status';
+          statusText.textContent = `已停止（已保存 ${doneCount}/${orderedAccounts.length}）`;
+        } else if (failCount > 0) {
+          statusText.className = 'bochk-dl-status is-error';
+          statusText.textContent = `本类最新完成 ${doneCount}/${orderedAccounts.length}，失败 ${failCount}${skipSuffix}`;
+        } else {
+          statusText.className = 'bochk-dl-status is-done';
+          statusText.textContent = `本类最新完成 ${doneCount}/${orderedAccounts.length}${skipSuffix}`;
+        }
+      });
+    });
+
+    syncUI();
   }
 
   init();
