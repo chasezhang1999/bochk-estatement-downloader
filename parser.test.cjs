@@ -13,6 +13,7 @@ const {
   extractLast4Digits,
   normalizeCardsSiteUrl,
   buildUploadedIndex,
+  isCreditCardOption,
   isUploadedInIndex,
 } = require('./bochk-estatement-downloader.user.js');
 
@@ -95,15 +96,24 @@ test('cleanText and sanitizeFilenamePart strip bullets and illegal characters', 
 });
 
 test('cards site uploaded index matches BOCHK card last-4 + YYYY-MM and skips tombstones/advices', () => {
-  assert.equal(extractLast4Digits('World Mastercard 月結單 1234-5678-9012-0013'), '0013');
+  assert.equal(extractLast4Digits('World Mastercard 月結單 1234-5678-9012-4321'), '4321');
   assert.equal(normalizeCardsSiteUrl('cards.example.com/'), 'https://cards.example.com');
   assert.equal(normalizeCardsSiteUrl(''), '');
 
   const idx = buildUploadedIndex({
-    s1: { digits: '0013', statementDate: '2026-10-15' },
-    s2: { digits: '0013', statementDate: '2026-09-15', x: 1 },
+    s1: { digits: '4321', statementDate: '2026-10-15' },
+    s2: { digits: '4321', statementDate: '2026-09-15', x: 1 },
   });
-  assert.equal(isUploadedInIndex(idx, 'World Mastercard 月結單 1234-5678-9012-0013', '2026-10'), true);
-  assert.equal(isUploadedInIndex(idx, 'World Mastercard 月結單 1234-5678-9012-0013', '2026-09'), false);
-  assert.equal(isUploadedInIndex(idx, '信用卡通知書 1234-5678-9012-0013', '2026-10'), false);
+  assert.equal(idx.digitsSet.has('4321'), true);
+  assert.equal(isUploadedInIndex(idx, 'World Mastercard 月結單 1234-5678-9012-4321', '2026-10'), true);
+  assert.equal(isUploadedInIndex(idx, 'World Mastercard 月結單 1234-5678-9012-4321', '2026-09'), false);
+  assert.equal(isUploadedInIndex(idx, '信用卡通知書 1234-5678-9012-4321', '2026-10'), false);
+});
+
+test('isCreditCardOption selects BOCHK credit card entries and excludes consolidated/advices', () => {
+  const idx = buildUploadedIndex({ s1: { digits: '4321', statementDate: '2026-10-15' } });
+  assert.equal(isCreditCardOption({ label: '綜合月結單 012-888-0-000000-0' }, idx), false);
+  assert.equal(isCreditCardOption({ label: '信用卡通知書 1234-5678-9012-4321' }, idx), false);
+  assert.equal(isCreditCardOption({ label: 'World Mastercard 月結單 1234-5678-9012-4321' }, idx), true);
+  assert.equal(isCreditCardOption({ label: 'Chill Card 月結單 5678-xxxx-xxxx-9999' }, idx), true);
 });
