@@ -1,0 +1,66 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const {
+  cleanText,
+  sanitizeFilenamePart,
+  extractPopupIndex,
+  extractYearHeader,
+  parsePeriodLabel,
+  isPdfBuffer,
+  buildUniqueFilenames,
+} = require('./bochk-estatement-downloader.user.js');
+
+test('extractPopupIndex parses standard BOCHK onclick handlers', () => {
+  assert.equal(extractPopupIndex("javascript:popupPdf('0');chengDiv(this);return false;"), '0');
+  assert.equal(extractPopupIndex('popupPdf("12")'), '12');
+  assert.equal(extractPopupIndex('popupPdf(7)'), '7');
+  assert.equal(extractPopupIndex('otherFn(1)'), null);
+});
+
+test('extractYearHeader recognizes Chinese and English year headers', () => {
+  assert.equal(extractYearHeader('2026年'), '2026');
+  assert.equal(extractYearHeader(' 2025 年 '), '2025');
+  assert.equal(extractYearHeader('2024'), '2024');
+  assert.equal(extractYearHeader('10 月'), null);
+});
+
+test('parsePeriodLabel handles monthly statements and advices across locales', () => {
+  assert.equal(parsePeriodLabel('10 月', '2026'), '2026-10');
+  assert.equal(parsePeriodLabel('• 02 月', '2026'), '2026-02');
+  assert.equal(parsePeriodLabel('9月', '2025'), '2025-09');
+  assert.equal(parsePeriodLabel('Oct', '2026'), '2026-10');
+  assert.equal(parsePeriodLabel('September', '2025'), '2025-09');
+  assert.equal(parsePeriodLabel('15/10/2026', '2026'), '2026-10-15');
+  assert.equal(parsePeriodLabel('15/10/2026 轉賬通知書', '2026'), '2026-10-15_轉賬通知書');
+  assert.equal(parsePeriodLabel('2026/10/03', '2026'), '2026-10-03');
+  assert.equal(parsePeriodLabel('10月5日', '2026'), '2026-10-05');
+});
+
+test('buildUniqueFilenames normalizes NBSP, unsafe chars, and duplicate labels', () => {
+  const names = buildUniqueFilenames(
+    [
+      { period: '2026-10' },
+      { period: '2026-10' },
+      { period: '2026-09' },
+    ],
+    'World Mastercard\u00a0月結單\u00a01234/5678'
+  );
+  assert.deepEqual(names, [
+    'World Mastercard 月結單 1234-5678_2026-10.pdf',
+    'World Mastercard 月結單 1234-5678_2026-10_2.pdf',
+    'World Mastercard 月結單 1234-5678_2026-09.pdf',
+  ]);
+});
+
+test('isPdfBuffer verifies %PDF- magic header and rejects HTML', () => {
+  const pdfBuf = Uint8Array.from(Buffer.from('%PDF-1.4\n...')).buffer;
+  const htmlBuf = Uint8Array.from(Buffer.from('<html><body>Session Timeout</body></html>')).buffer;
+  assert.equal(isPdfBuffer(pdfBuf), true);
+  assert.equal(isPdfBuffer(htmlBuf), false);
+  assert.equal(isPdfBuffer(new ArrayBuffer(2)), false);
+});
+
+test('cleanText and sanitizeFilenamePart strip bullets and illegal characters', () => {
+  assert.equal(cleanText('•  01 月 '), '01 月');
+  assert.equal(sanitizeFilenamePart('A:B/C*D?'), 'A-B-C-D');
+});
