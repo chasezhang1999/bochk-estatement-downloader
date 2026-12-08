@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         中银香港电子结单批量下载
 // @namespace    chase.bochk-estatement-downloader
-// @version      0.4.0
-// @description  在中银香港网上银行批量串行下载 PDF 结单，支持登录后自动直达结单页并默认搜索第一张卡、跨页全量下载、下载最新、本类全部最新、全部卡未上传一键补齐，并支持关联个人账单站自动标重。
+// @version      0.5.0
+// @description  在中银香港网上银行批量串行下载 PDF 结单，支持登录后自动直达结单页并默认搜索第一张卡、跨页全量下载、下载最新、本类全部最新、全部卡未上传一键补齐，以及关联个人账单站自动标重与下载后自动推送入库。
 // @license      MIT
 // @match        https://its.bochk.com/*
 // @run-at       document-idle
@@ -35,6 +35,7 @@
   const SESSION_AUTO_JUMPED = 'bochk_dl_auto_jumped';
   const SESSION_AUTO_SEARCHED = 'bochk_dl_auto_searched';
   const GM_CARDS_SITE_URL = 'cardsSiteUrl';
+  const GM_CARDS_AUTO_PUSH = 'cardsAutoPush';
 
   const EN_MONTHS = {
     jan: '01', january: '01',
@@ -290,6 +291,92 @@
     } catch (_) {
       // Ignore storage errors.
     }
+  }
+
+  function isAutoPushEnabled() {
+    return gmGet(GM_CARDS_AUTO_PUSH, true) !== false;
+  }
+
+  function setAutoPushEnabled(enabled) {
+    gmSet(GM_CARDS_AUTO_PUSH, Boolean(enabled));
+  }
+
+  async function toBase64(data) {
+    const buf = data instanceof ArrayBuffer
+      ? data
+      : (typeof data?.arrayBuffer === 'function' ? await data.arrayBuffer() : data);
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    const chunk = 0x8000;
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function pushPdfToCardsSite(data, filename) {
+    return new Promise((resolve) => {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      if (!siteUrl || !isAutoPushEnabled() || typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ skipped: true });
+        return;
+      }
+      Promise.resolve(toBase64(data)).then((pdfBase64) => {
+        GM_xmlhttpRequest({
+          method: 'POST',
+          url: `${siteUrl}/api/statement/import`,
+          headers: { 'Content-Type': 'application/json' },
+          data: JSON.stringify({ filename, pdfBase64, source: 'userscript' }),
+          anonymous: false,
+          timeout: 30000,
+          onload(res) {
+            if (res.status === 401 || res.status === 403) {
+              resolve({ ok: false, authRequired: true, message: '账单站未登录' });
+              return;
+            }
+            let parsed = null;
+            try { parsed = JSON.parse(res.responseText); } catch (_) {}
+            if (res.status < 200 || res.status >= 300 || !parsed?.ok) {
+              resolve({ ok: false, message: parsed?.error || `HTTP ${res.status}` });
+              return;
+            }
+            resolve({
+              ok: true,
+              imported: Number(parsed.imported || 0),
+              updated: Number(parsed.updated || 0),
+              alreadyExists: !parsed.unsupported && Number(parsed.imported || 0) === 0 && Number(parsed.updated || 0) === 0 && Number(parsed.skipped || 0) > 0,
+              unsupported: Boolean(parsed.unsupported),
+              resolvedPending: Number(parsed.resolvedPending || 0),
+            });
+          },
+          onerror() { resolve({ ok: false, message: '连接失败' }); },
+          ontimeout() { resolve({ ok: false, message: '超时' }); },
+        });
+      }).catch((e) => resolve({ ok: false, message: e?.message || '编码失败' }));
+    });
+  }
+
+  function formatPushRowStatus(pushRes, filename) {
+    if (!pushRes || pushRes.skipped) return { state: 'ok', text: '已保存', title: filename };
+    if (pushRes.ok) {
+      if (pushRes.imported > 0) return { state: 'ok', text: '已推送入库', title: `${filename}（已自动入库账单站）` };
+      if (pushRes.updated > 0) return { state: 'ok', text: '已推送更新', title: `${filename}（已更新账单站记录）` };
+      if (pushRes.alreadyExists) return { state: 'uploaded', text: '已保存·站内已有', title: `${filename}（账单站中已存在）` };
+      if (pushRes.unsupported) return { state: 'ok', text: '已保存(非信用卡)', title: `${filename}（非信用卡结单，仅本地保存）` };
+      return { state: 'ok', text: '已保存', title: filename };
+    }
+    if (pushRes.authRequired) return { state: 'ok', text: '已保存(未登录)', title: `${filename}（账单站未登录，点按钮登录后重试）` };
+    return { state: 'ok', text: '已保存(推送失败)', title: `${filename}（推送失败：${pushRes.message || '未知错误'}）` };
+  }
+
+  function appendPushSummary(baseText, stats) {
+    if (!stats) return baseText;
+    const parts = [];
+    if (stats.imported > 0) parts.push(`推送入库 ${stats.imported}`);
+    if (stats.updated > 0) parts.push(`更新 ${stats.updated}`);
+    if (stats.authRequired) parts.push('账单站未登录未推送');
+    else if (stats.failed > 0) parts.push(`推送失败 ${stats.failed}`);
+    return parts.length > 0 ? `${baseText} · ${parts.join('，')}` : baseText;
   }
 
   function fetchCardsUploadedIndex(siteUrl) {
@@ -963,6 +1050,15 @@
     btnCards.type = 'button';
     btnCards.className = 'bochk-dl-link';
 
+    const autoPushLabel = document.createElement('label');
+    autoPushLabel.className = 'bochk-dl-opt';
+    autoPushLabel.title = '下载 PDF 的同时自动推送解析入库到关联的个人账单站（复用浏览器登录态）';
+    const autoPushCb = document.createElement('input');
+    autoPushCb.type = 'checkbox';
+    autoPushCb.checked = isAutoPushEnabled();
+    autoPushCb.addEventListener('change', () => setAutoPushEnabled(autoPushCb.checked));
+    autoPushLabel.append(autoPushCb, document.createTextNode('自动推送'));
+
     const autoJumpLabel = document.createElement('label');
     autoJumpLabel.className = 'bochk-dl-opt';
     autoJumpLabel.title = '登录后自动跳至电子结单并搜索默认第一张卡';
@@ -987,6 +1083,7 @@
       btnRetry,
       sep2,
       btnCards,
+      autoPushLabel,
       autoJumpLabel,
       statusText
     );
@@ -996,6 +1093,29 @@
     let abortController = null;
     let uploadedIndex = null;
     let cardsSyncState = 'idle'; // 'idle' | 'syncing' | 'ok' | 'auth' | 'error'
+    let currentPushStats = null;
+
+    async function deliverPdf(buffer, filename) {
+      triggerBlobDownload(buffer, filename);
+      const pushRes = await pushPdfToCardsSite(buffer, filename);
+      if (pushRes && !pushRes.skipped) {
+        if (currentPushStats) {
+          if (pushRes.ok) {
+            currentPushStats.imported += pushRes.imported || 0;
+            currentPushStats.updated += pushRes.updated || 0;
+          } else if (pushRes.authRequired) {
+            currentPushStats.authRequired = true;
+          } else {
+            currentPushStats.failed += 1;
+          }
+        }
+        if (pushRes.authRequired) {
+          cardsSyncState = 'auth';
+          updateCardsButton();
+        }
+      }
+      return formatPushRowStatus(pushRes, filename);
+    }
 
     const actionButtons = [
       { key: 'selected', el: btnSelected },
@@ -1011,6 +1131,8 @@
 
     function updateCardsButton() {
       const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      autoPushLabel.style.display = siteUrl ? '' : 'none';
+      autoPushCb.checked = isAutoPushEnabled();
       btnCards.classList.remove('is-warn');
       if (!siteUrl) {
         btnCards.textContent = '关联账单站';
@@ -1189,6 +1311,7 @@
       btnNone.disabled = running;
       btnRetry.disabled = running;
       btnCards.disabled = running;
+      autoPushCb.disabled = running;
       btnRetry.style.display = failedCount > 0 ? '' : 'none';
 
       for (const it of items) {
@@ -1222,15 +1345,24 @@
       activeTask = taskKey;
       abortController = new AbortController();
       const { signal } = abortController;
+      currentPushStats = { imported: 0, updated: 0, failed: 0, authRequired: false };
       statusText.className = 'bochk-dl-status';
       syncUI();
 
       try {
         await executor(signal);
       } finally {
+        const pushStats = currentPushStats;
+        currentPushStats = null;
+        if (statusText.textContent && pushStats) {
+          statusText.textContent = appendPushSummary(statusText.textContent, pushStats);
+        }
         activeTask = null;
         abortController = null;
         syncUI();
+        if (pushStats && (pushStats.imported > 0 || pushStats.updated > 0)) {
+          void syncCardsSite();
+        }
       }
     }
 
@@ -1272,11 +1404,11 @@
 
           try {
             const buffer = await fetchStatementPdf(baseFormEntries, item.index, signal);
-            triggerBlobDownload(buffer, item.filename);
+            const stInfo = await deliverPdf(buffer, item.filename);
             doneCount++;
             consecutiveErrors = 0;
             item.checkbox.checked = false;
-            setRowStatus(item, 'ok', '已保存', item.filename);
+            setRowStatus(item, stInfo.state, stInfo.text, stInfo.title);
           } catch (err) {
             if (err.name === 'AbortError') {
               setRowStatus(item, item.uploaded ? 'uploaded' : '', item.uploaded ? '已入库' : '');
@@ -1383,12 +1515,12 @@
 
               try {
                 const buffer = await fetchStatementPdf(pageEntries, item.index, signal);
-                triggerBlobDownload(buffer, filename);
+                const stInfo = await deliverPdf(buffer, filename);
                 doneCount++;
                 consecutiveErrors = 0;
                 if (isLivePage) {
                   item.checkbox.checked = false;
-                  setRowStatus(item, 'ok', '已保存', filename);
+                  setRowStatus(item, stInfo.state, stInfo.text, stInfo.title);
                 }
               } catch (err) {
                 if (err.name === 'AbortError') {
@@ -1486,8 +1618,8 @@
             setRowStatus(latest, 'loading', '下载中…');
             statusText.textContent = `下载最新 ${latest.period}…`;
             const buffer = await fetchStatementPdf(baseFormEntries, latest.index, signal);
-            triggerBlobDownload(buffer, latest.filename);
-            setRowStatus(latest, 'ok', '已保存', latest.filename);
+            const stInfo = await deliverPdf(buffer, latest.filename);
+            setRowStatus(latest, stInfo.state, stInfo.text, stInfo.title);
             statusText.className = 'bochk-dl-status is-done';
             statusText.textContent = `已保存最新 ${latest.period}`;
           } else {
@@ -1505,7 +1637,7 @@
             const filename = createFilenameAllocator()(prefix, latest.period);
             statusText.textContent = `下载最新 ${latest.period}…`;
             const buffer = await fetchStatementPdf(p1.entries, latest.index, signal);
-            triggerBlobDownload(buffer, filename);
+            await deliverPdf(buffer, filename);
             statusText.className = 'bochk-dl-status is-done';
             statusText.textContent = `已保存最新 ${latest.period}`;
           }
@@ -1570,8 +1702,8 @@
                 const filename = nextFilename(acc.label, latest.period);
                 setRowStatus(latest, 'loading', '下载中…');
                 const buffer = await fetchStatementPdf(baseFormEntries, latest.index, signal);
-                triggerBlobDownload(buffer, filename);
-                setRowStatus(latest, 'ok', '已保存', filename);
+                const stInfo = await deliverPdf(buffer, filename);
+                setRowStatus(latest, stInfo.state, stInfo.text, stInfo.title);
                 doneCount++;
                 consecutiveErrors = 0;
               } else {
@@ -1623,7 +1755,7 @@
                 }
                 const filename = nextFilename(acc.label, latest.period);
                 const buffer = await fetchStatementPdf(parsed.entries, latest.index, signal);
-                triggerBlobDownload(buffer, filename);
+                await deliverPdf(buffer, filename);
                 doneCount++;
                 consecutiveErrors = 0;
               }
@@ -1820,12 +1952,12 @@
 
                 try {
                   const buffer = await fetchStatementPdf(pageEntries, item.index, signal);
-                  triggerBlobDownload(buffer, filename);
+                  const stInfo = await deliverPdf(buffer, filename);
                   doneCount++;
                   consecutiveErrors = 0;
                   if (isLivePage) {
                     item.checkbox.checked = false;
-                    setRowStatus(item, 'ok', '已保存', filename);
+                    setRowStatus(item, stInfo.state, stInfo.text, stInfo.title);
                   }
                 } catch (err) {
                   if (err.name === 'AbortError') {
